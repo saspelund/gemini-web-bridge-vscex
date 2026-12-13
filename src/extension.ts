@@ -108,12 +108,12 @@ export function activate(context: vscode.ExtensionContext) {
           isCheckingUsage = false;
           setDisconnectedStatus(statusBar, 0);
         } else {
-          persistOpenSessions(false).catch(() => {});
+          persistOpenSessions(false).catch(() => { });
           applyConnectedQuotaStatus(statusBar, null, bridges.size);
         }
       },
       () => {
-        persistOpenSessions(false).catch(() => {});
+        persistOpenSessions(false).catch(() => { });
       }
     );
     bridges.set(id, instance);
@@ -124,7 +124,7 @@ export function activate(context: vscode.ExtensionContext) {
   const ensureRefreshTimer = () => {
     if (refreshTimer) return;
     refreshTimer = setInterval(() => {
-      updateUsageStatus().catch(() => {});
+      updateUsageStatus().catch(() => { });
     }, 10 * 60 * 1000);
   };
 
@@ -304,4 +304,4 @@ async function ensureConnected(primary?: GeminiCdpBridge): Promise<GeminiCdpBrid
   return undefined;
 }
 
-export function deactivate() {}
+export function deactivate() { }

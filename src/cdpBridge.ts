@@ -112,7 +112,7 @@ export class GeminiCdpBridge {
           this.currentUrl = navUrl;
           this.onUrlChange?.(this, navUrl);
         }
-        this.injectScript().catch(() => {});
+        this.injectScript().catch(() => { });
       }
     });
 
@@ -140,7 +140,7 @@ export class GeminiCdpBridge {
   private teardownInternal(): void {
     try {
       this.cdpSession?.close?.();
-    } catch {}
+    } catch { }
     this.cdpSession = null;
     this.tab = null;
     this.pageSessionId = null;
@@ -285,7 +285,7 @@ export class GeminiCdpBridge {
       if (isValidGeminiAppUrl(href)) {
         this.currentUrl = href;
       }
-    } catch {}
+    } catch { }
     return this.currentUrl;
   }
 
@@ -362,7 +362,7 @@ export class GeminiCdpBridge {
               returnByValue: true
             });
           }
-        } catch {}
+        } catch { }
       }
       this.suppressAutoInject = false;
     }
