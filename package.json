@@ -1,0 +1,92 @@
+{
+  "name": "gemini-web-bridge",
+  "displayName": "Gemini Web Bridge",
+  "description": "Bridge VS Code workspace and terminal with Gemini Web Chat in the Integrated Browser",
+  "version": "1.0.0",
+  "publisher": "local-dev",
+  "license": "UNLICENSED",
+  "engines": {
+    "vscode": "^1.100.0"
+  },
+  "enabledApiProposals": [
+    "browser"
+  ],
+  "categories": ["Other"],
+  "activationEvents": ["onStartupFinished"],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "geminiBridge.openAndAttach",
+        "title": "Gemini Bridge: Open & Attach Gemini Web Chat"
+      },
+      {
+        "command": "geminiBridge.sendFileToChat",
+        "title": "Gemini: Upload File to Chat"
+      },
+      {
+        "command": "geminiBridge.sendEditorSelectionToChat",
+        "title": "Gemini: Send Selection to Chat"
+      },
+      {
+        "command": "geminiBridge.sendTerminalSelectionToChat",
+        "title": "Gemini: Send Terminal Output to Chat"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "geminiBridge.sendEditorSelectionToChat",
+        "key": "ctrl+alt+c",
+        "mac": "cmd+alt+c",
+        "when": "editorTextFocus && editorHasSelection"
+      },
+      {
+        "command": "geminiBridge.sendTerminalSelectionToChat",
+        "key": "ctrl+alt+c",
+        "mac": "cmd+alt+c",
+        "when": "terminalFocus && terminalTextSelected"
+      }
+    ],
+    "menus": {
+      "explorer/context": [
+        {
+          "command": "geminiBridge.sendFileToChat",
+          "group": "1_modification@100"
+        }
+      ],
+      "editor/title/context": [
+        {
+          "command": "geminiBridge.sendFileToChat",
+          "group": "1_modification@100"
+        }
+      ],
+      "editor/context": [
+        {
+          "command": "geminiBridge.sendEditorSelectionToChat",
+          "when": "editorHasSelection",
+          "group": "navigation@100"
+        }
+      ],
+      "terminal/context": [
+        {
+          "command": "geminiBridge.sendTerminalSelectionToChat",
+          "group": "navigation@100"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "@types/vscode": "^1.100.0",
+    "@types/ws": "^8.5.10",
+    "typescript": "^5.4.0"
+  },
+  "dependencies": {
+    "ws": "^8.16.0"
+  }
+}

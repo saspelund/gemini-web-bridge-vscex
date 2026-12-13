@@ -1,0 +1,14 @@
+# Dependencies
+node_modules/
+
+# Compiled TypeScript output
+out/
+dist/
+
+# Packaged VS Code extensions
+*.vsix
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode-test/
