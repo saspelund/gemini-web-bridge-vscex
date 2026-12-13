@@ -31,6 +31,10 @@
       {
         "command": "geminiBridge.sendTerminalSelectionToChat",
         "title": "Gemini: Send Terminal Output to Chat"
+      },
+      {
+        "command": "geminiBridge.openUsageInVSCode",
+        "title": "Gemini Bridge: Open Usage Page in VS Code"
       }
     ],
     "keybindings": [

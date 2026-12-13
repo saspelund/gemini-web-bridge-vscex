@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import * as path from 'path';
-import { GeminiCdpBridge } from './cdpBridge';
+import { GeminiCdpBridge, UsageQuotaInfo } from './cdpBridge';
 
 const EXT_MAP: Record<string, string> = {
   typescript: 'ts', ts: 'ts', javascript: 'js', js: 'js',
@@ -12,10 +12,19 @@ const EXT_MAP: Record<string, string> = {
 
 export function activate(context: vscode.ExtensionContext) {
   const statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
-  statusBar.text = '$(plug) Gemini Bridge: Disconnected';
   statusBar.command = 'geminiBridge.openAndAttach';
+  setDisconnectedStatus(statusBar);
   statusBar.show();
   context.subscriptions.push(statusBar);
+
+  let refreshTimer: NodeJS.Timeout | undefined;
+
+  const updateUsageStatus = async () => {
+    if (!bridge.isConnected) return;
+    const quota = await bridge.fetchUsageQuota();
+    if (!bridge.isConnected) return;
+    applyConnectedQuotaStatus(statusBar, quota);
+  };
 
   const bridge = new GeminiCdpBridge(
     async (payload) => {
@@ -30,30 +39,136 @@ export function activate(context: vscode.ExtensionContext) {
       }
     },
     () => {
-      statusBar.text = '$(plug) Gemini Bridge: Disconnected';
+      if (refreshTimer) {
+        clearInterval(refreshTimer);
+        refreshTimer = undefined;
+      }
+      setDisconnectedStatus(statusBar);
     }
   );
 
+  context.subscriptions.push({
+    dispose: () => {
+      if (refreshTimer) clearInterval(refreshTimer);
+    }
+  });
 
+  context.subscriptions.push(
+    vscode.commands.registerCommand('geminiBridge.openUsageInVSCode', async () => {
+      const win = vscode.window as any;
+      if (typeof win.openBrowserTab === 'function') {
+        const usageTab = await win.openBrowserTab('https://gemini.google.com', {
+          viewColumn: vscode.ViewColumn.Beside
+        });
+        const cdp = await usageTab.startCDPSession();
+        let id = 1;
+        cdp.onDidReceiveMessage((raw: any) => {
+          const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          if (msg.id === 1 && msg.result?.targetInfos) {
+            const target = msg.result.targetInfos.find((t: any) => t.type === 'page');
+            if (target) {
+              cdp.sendMessage({
+                id: 2,
+                method: 'Target.attachToTarget',
+                params: { targetId: target.targetId, flatten: true }
+              });
+            }
+          } else if (msg.id === 2 && msg.result?.sessionId) {
+            setTimeout(() => {
+              cdp.sendMessage({
+                id: 3,
+                sessionId: msg.result.sessionId,
+                method: 'Runtime.evaluate',
+                params: {
+                  expression: `
+                    const link = document.querySelector('a[href*="/usage"]');
+                    if (link) { link.click(); }
+                    else {
+                      window.history.pushState({}, '', '/usage');
+                      window.dispatchEvent(new PopStateEvent('popstate'));
+                    }
+                  `,
+                  userGesture: true
+                }
+              });
+            }, 2000);
+          }
+        });
+        cdp.sendMessage({ id: id++, method: 'Target.getTargets', params: {} });
+      }
+    })
+  );
+
+  // 1. Open Gemini in Integrated Browser & attach bridge
   context.subscriptions.push(
     vscode.commands.registerCommand('geminiBridge.openAndAttach', async () => {
       if (bridge.isConnected) {
         await bridge.injectScript();
-        vscode.window.showInformationMessage('Gemini Web Bridge script re-injected.');
+        statusBar.text = '$(sync~spin) Gemini Bridge: Checking quota...';
+        await updateUsageStatus();
         return;
       }
 
       try {
         await bridge.openAndConnect('https://gemini.google.com/app');
-        statusBar.text = '$(check) Gemini Bridge: Connected';
-        vscode.window.showInformationMessage('Gemini Web Bridge connected.');
+        statusBar.text = '$(sync~spin) Gemini Bridge: Checking quota...';
+        await updateUsageStatus();
+
+        if (refreshTimer) clearInterval(refreshTimer);
+        refreshTimer = setInterval(() => {
+          updateUsageStatus().catch(() => { });
+        }, 10 * 60 * 1000);
       } catch (err: any) {
+        setDisconnectedStatus(statusBar);
         vscode.window.showErrorMessage(`Gemini Bridge error: ${err.message}`);
       }
     })
   );
 
-  // 3. Right-click selection in Editor -> Send to Gemini Chat
+  // Manual quota refresh command
+  context.subscriptions.push(
+    vscode.commands.registerCommand('geminiBridge.refreshUsage', async () => {
+      if (!(await ensureConnected(bridge))) return;
+      statusBar.text = '$(sync~spin) Gemini Bridge: Refreshing...';
+      await updateUsageStatus();
+    })
+  );
+
+  // 2. Right-click file in Explorer/Editor -> Upload to Gemini Chat
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      'geminiBridge.sendFileToChat',
+      async (uri?: vscode.Uri, uris?: vscode.Uri[]) => {
+        if (!(await ensureConnected(bridge))) return;
+
+        const targets = uris && uris.length > 0 ? uris : uri ? [uri] : [];
+        if (targets.length === 0 && vscode.window.activeTextEditor) {
+          targets.push(vscode.window.activeTextEditor.document.uri);
+        }
+        if (targets.length === 0) {
+          vscode.window.showWarningMessage('Select a file in Explorer or open an editor first.');
+          return;
+        }
+
+        const filePaths = targets.map((u) => u.fsPath);
+        const uploaded = await bridge.uploadFiles(filePaths);
+
+        if (uploaded) {
+          vscode.window.showInformationMessage(`Uploaded ${filePaths.length} file(s) to Gemini chat.`);
+        } else {
+          for (const u of targets) {
+            const bytes = await vscode.workspace.fs.readFile(u);
+            const content = Buffer.from(bytes).toString('utf8');
+            const name = path.basename(u.fsPath);
+            await bridge.insertTextIntoPrompt(`File: \`${name}\`\n\`\`\`\n${content}\n\`\`\``);
+          }
+          vscode.window.showInformationMessage('Inserted file contents into Gemini prompt box.');
+        }
+      }
+    )
+  );
+
+  // 3. Selection in Editor -> Send to Gemini Chat
   context.subscriptions.push(
     vscode.commands.registerCommand('geminiBridge.sendEditorSelectionToChat', async () => {
       if (!(await ensureConnected(bridge))) return;
@@ -74,7 +189,7 @@ export function activate(context: vscode.ExtensionContext) {
     })
   );
 
-  // 4. Right-click selection in Terminal -> Paste to Gemini Chat
+  // 4. Selection in Terminal -> Paste to Gemini Chat
   context.subscriptions.push(
     vscode.commands.registerCommand('geminiBridge.sendTerminalSelectionToChat', async () => {
       if (!(await ensureConnected(bridge))) return;
@@ -98,6 +213,44 @@ export function activate(context: vscode.ExtensionContext) {
       }
     })
   );
+}
+
+function setDisconnectedStatus(statusBar: vscode.StatusBarItem) {
+  statusBar.text = '$(plug) Gemini Bridge: Disconnected';
+  statusBar.tooltip = 'Click to open Gemini Web Chat and attach bridge';
+}
+
+function applyConnectedQuotaStatus(
+  statusBar: vscode.StatusBarItem,
+  quota: UsageQuotaInfo | null
+) {
+  if (quota && quota.fiveHourRemainingPct !== null) {
+    const resetPart = quota.fiveHourReset24 ? `: ${quota.fiveHourReset24}` : '';
+    statusBar.text = `$(check) Gemini Bridge: 5h: ${quota.fiveHourRemainingPct}%${resetPart}`;
+  } else {
+    statusBar.text = '$(check) Gemini Bridge: Connected';
+  }
+
+  const md = new vscode.MarkdownString('', true);
+  md.isTrusted = true;
+  md.appendMarkdown('**Gemini Web Usage Limits**\n\n');
+
+  if (quota && quota.fiveHourRemainingPct !== null) {
+    const fiveReset = quota.fiveHourReset24 ? ` (resets at **${quota.fiveHourReset24}**)` : '';
+    md.appendMarkdown(`* **5-hour limit:** **${quota.fiveHourRemainingPct}%** remaining${fiveReset}\n`);
+  } else {
+    md.appendMarkdown('* **5-hour limit:** Unavailable (sign in or click Refresh)\n');
+  }
+
+  if (quota && quota.weeklyRemainingPct !== null) {
+    const weekReset = quota.weeklyResetRaw ? ` (resets **${quota.weeklyResetRaw}**)` : '';
+    md.appendMarkdown(`* **7-day limit:** **${quota.weeklyRemainingPct}%** remaining${weekReset}\n`);
+  }
+
+  md.appendMarkdown(
+    '\n[$(refresh) Refresh Quota](command:geminiBridge.refreshUsage)  |  [Open Usage Page](command:geminiBridge.openUsageInVSCode)'
+  );
+  statusBar.tooltip = md;
 }
 
 async function ensureConnected(bridge: GeminiCdpBridge): Promise<boolean> {
@@ -146,4 +299,4 @@ async function handleRunCommandInTerminal(command: string) {
   terminal.sendText(cleaned, true);
 }
 
-export function deactivate() {}
+export function deactivate() { }
