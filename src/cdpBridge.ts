@@ -17,28 +17,64 @@ export interface UsageQuotaInfo {
   rawSnippet: string;
 }
 
+function isValidGeminiAppUrl(rawUrl: string | undefined | null): boolean {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(rawUrl);
+    return (
+      parsed.hostname === 'gemini.google.com' &&
+      !parsed.pathname.includes('/widget/')
+    );
+  } catch {
+    return false;
+  }
+}
+
 export class GeminiCdpBridge {
+  public readonly id: string;
+  public viewColumn: vscode.ViewColumn;
+  public currentUrl: string;
   private tab: any = null;
   private cdpSession: any = null;
   private pageSessionId: string | null = null;
   private nextId = 1;
   private pending = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
   private onEvent: BridgeEventHandler;
-  private onDisconnect: () => void;
+  private onDisconnect: (bridge: GeminiCdpBridge) => void;
+  private onUrlChange?: (bridge: GeminiCdpBridge, url: string) => void;
   private suppressAutoInject = false;
   private usageCheckInFlight: Promise<UsageQuotaInfo | null> | null = null;
+  private disconnectedNotified = false;
 
-  constructor(onEvent: BridgeEventHandler, onDisconnect: () => void) {
+  constructor(
+    id: string,
+    viewColumn: vscode.ViewColumn,
+    onEvent: BridgeEventHandler,
+    onDisconnect: (bridge: GeminiCdpBridge) => void,
+    onUrlChange?: (bridge: GeminiCdpBridge, url: string) => void
+  ) {
+    this.id = id;
+    this.viewColumn = viewColumn;
+    this.currentUrl = 'https://gemini.google.com/app';
     this.onEvent = onEvent;
     this.onDisconnect = onDisconnect;
+    this.onUrlChange = onUrlChange;
   }
 
   public get isConnected(): boolean {
     return this.cdpSession !== null && this.pageSessionId !== null;
   }
 
-  public async openAndConnect(url = 'https://gemini.google.com'): Promise<void> {
-    this.disconnect();
+  public get chatHash(): string | null {
+    if (!isValidGeminiAppUrl(this.currentUrl)) return null;
+    const match = this.currentUrl.match(/gemini\.google\.com\/app\/([a-zA-Z0-9_-]+)/);
+    return match ? match[1] : null;
+  }
+
+  public async openAndConnect(url = 'https://gemini.google.com/app'): Promise<void> {
+    this.teardownInternal();
+    this.disconnectedNotified = false;
+    this.currentUrl = isValidGeminiAppUrl(url) ? url : 'https://gemini.google.com/app';
 
     const win = vscode.window as any;
     if (typeof win.openBrowserTab !== 'function') {
@@ -47,10 +83,22 @@ export class GeminiCdpBridge {
       );
     }
 
-    const tab = await win.openBrowserTab(url, {
-      viewColumn: vscode.ViewColumn.Beside
+    const tab = await win.openBrowserTab(this.currentUrl, {
+      viewColumn: this.viewColumn,
+      preserveFocus: true
     });
+    await this.attachToTab(tab, this.currentUrl);
+  }
+
+  public async attachToTab(tab: any, fallbackUrl = 'https://gemini.google.com/app'): Promise<void> {
+    this.teardownInternal();
+    this.disconnectedNotified = false;
+    this.currentUrl = isValidGeminiAppUrl(fallbackUrl) ? fallbackUrl : 'https://gemini.google.com/app';
     this.tab = tab;
+
+    if (!tab || typeof tab.startCDPSession !== 'function') {
+      throw new Error('Target tab does not support CDP sessions.');
+    }
 
     const cdp = await tab.startCDPSession();
     this.cdpSession = cdp;
@@ -69,6 +117,13 @@ export class GeminiCdpBridge {
       ) {
         try {
           const payload = JSON.parse(msg.params.payload);
+          if (payload.action === 'urlChanged' && typeof payload.url === 'string') {
+            if (isValidGeminiAppUrl(payload.url) && payload.url !== this.currentUrl) {
+              this.currentUrl = payload.url;
+              this.onUrlChange?.(this, payload.url);
+            }
+            return;
+          }
           this.onEvent(payload);
         } catch (e) {
           console.error('Failed to parse bridge payload', e);
@@ -76,33 +131,45 @@ export class GeminiCdpBridge {
       } else if (
         !this.suppressAutoInject &&
         msg.sessionId === this.pageSessionId &&
-        (msg.method === 'Page.frameNavigated' || msg.method === 'Page.loadEventFired')
+        (msg.method === 'Page.frameNavigated' ||
+          msg.method === 'Page.navigatedWithinDocument' ||
+          msg.method === 'Page.loadEventFired')
       ) {
-        this.injectScript().catch(() => { });
+        const isMainFrame = msg.method === 'Page.navigatedWithinDocument' || !msg.params?.frame?.parentId;
+        const navUrl = msg.params?.frame?.url || msg.params?.url;
+        if (isMainFrame && isValidGeminiAppUrl(navUrl) && navUrl !== this.currentUrl) {
+          this.currentUrl = navUrl;
+          this.onUrlChange?.(this, navUrl);
+        }
+        this.injectScript().catch(() => {});
       }
     });
 
     if (typeof cdp.onDidClose === 'function') {
       cdp.onDidClose(() => {
-        this.disconnect();
-        this.onDisconnect();
+        this.handleSessionClosed();
       });
     }
     if (typeof tab.onDidClose === 'function') {
       tab.onDidClose(() => {
-        this.disconnect();
-        this.onDisconnect();
+        this.handleSessionClosed();
       });
     }
 
-    await this.attachToPageTarget();
-    await this.setupPageSession();
+    try {
+      await this.attachToPageTarget();
+      await this.setupPageSession();
+      await this.syncUrl();
+    } catch (err) {
+      this.teardownInternal();
+      throw err;
+    }
   }
 
-  public disconnect(): void {
+  private teardownInternal(): void {
     try {
       this.cdpSession?.close?.();
-    } catch { }
+    } catch {}
     this.cdpSession = null;
     this.tab = null;
     this.pageSessionId = null;
@@ -114,13 +181,26 @@ export class GeminiCdpBridge {
     this.pending.clear();
   }
 
-  public sendCommand(
+  private handleSessionClosed(): void {
+    this.teardownInternal();
+    if (!this.disconnectedNotified) {
+      this.disconnectedNotified = true;
+      this.onDisconnect(this);
+    }
+  }
+
+  public disconnect(): void {
+    this.disconnectedNotified = true;
+    this.teardownInternal();
+  }
+
+  public async sendCommand(
     method: string,
     params: Record<string, any> = {},
     sessionId?: string
   ): Promise<any> {
     if (!this.cdpSession) {
-      return Promise.reject(new Error('Not connected to Gemini Integrated Browser tab.'));
+      throw new Error('Not connected to Gemini Integrated Browser tab.');
     }
     const id = this.nextId++;
     const packet: Record<string, any> = { id, method, params };
@@ -129,20 +209,32 @@ export class GeminiCdpBridge {
       packet.sessionId = targetSession;
     }
 
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.cdpSession.sendMessage(packet);
-    });
+    try {
+      return await new Promise((resolve, reject) => {
+        this.pending.set(id, { resolve, reject });
+        this.cdpSession.sendMessage(packet);
+      });
+    } catch (err: any) {
+      const msg = String(err?.message || err || '');
+      if (/session not found|target closed|cdp session closed|detached/i.test(msg)) {
+        this.handleSessionClosed();
+      }
+      throw err;
+    }
   }
 
   private async attachToPageTarget(): Promise<void> {
     const { targetInfos } = await this.sendCommand('Target.getTargets', {}, '');
     const pageTarget =
-      targetInfos.find((t: any) => t.type === 'page' && t.url?.includes('gemini.google.com')) ||
-      targetInfos.find((t: any) => t.type === 'page');
+      targetInfos.find((t: any) => t.type === 'page' && isValidGeminiAppUrl(t.url)) ||
+      targetInfos.find((t: any) => t.type === 'page' && !t.url?.includes('ogs.google.com'));
 
     if (!pageTarget) {
-      throw new Error('Could not find an active page target in the Integrated Browser.');
+      throw new Error('Could not find an active Gemini page target in the Integrated Browser.');
+    }
+
+    if (isValidGeminiAppUrl(pageTarget.url)) {
+      this.currentUrl = pageTarget.url;
     }
 
     const { sessionId } = await this.sendCommand(
@@ -158,8 +250,47 @@ export class GeminiCdpBridge {
     await this.sendCommand('Runtime.enable');
     await this.sendCommand('DOM.enable');
     await this.sendCommand('Runtime.addBinding', { name: '__geminiBridgeSend' });
+
+    const urlWatcherScript = `
+      (() => {
+        if (window.__geminiUrlWatcherInstalled) return;
+        window.__geminiUrlWatcherInstalled = true;
+        if (window.top !== window.self) return;
+        let lastUrl = location.href;
+        const notifyUrl = () => {
+          if (location.href === lastUrl) return;
+          lastUrl = location.href;
+          if (!lastUrl.includes('gemini.google.com')) return;
+          if (typeof window.__geminiBridgeSend === 'function') {
+            window.__geminiBridgeSend(JSON.stringify({ action: 'urlChanged', url: lastUrl }));
+          }
+        };
+        const origPush = history.pushState.bind(history);
+        const origReplace = history.replaceState.bind(history);
+        history.pushState = function(...args) {
+          const ret = origPush(...args);
+          notifyUrl();
+          return ret;
+        };
+        history.replaceState = function(...args) {
+          const ret = origReplace(...args);
+          notifyUrl();
+          return ret;
+        };
+        window.addEventListener('popstate', notifyUrl);
+        window.addEventListener('hashchange', notifyUrl);
+        if (lastUrl.includes('gemini.google.com') && typeof window.__geminiBridgeSend === 'function') {
+          window.__geminiBridgeSend(JSON.stringify({ action: 'urlChanged', url: lastUrl }));
+        }
+      })();
+    `;
+
     await this.sendCommand('Page.addScriptToEvaluateOnNewDocument', {
-      source: INJECTED_CLIENT_SCRIPT
+      source: urlWatcherScript + '\n' + INJECTED_CLIENT_SCRIPT
+    });
+    await this.sendCommand('Runtime.evaluate', {
+      expression: urlWatcherScript,
+      userGesture: true
     });
     await this.injectScript();
   }
@@ -170,6 +301,21 @@ export class GeminiCdpBridge {
       expression: INJECTED_CLIENT_SCRIPT,
       userGesture: true
     });
+  }
+
+  public async syncUrl(): Promise<string> {
+    if (!this.isConnected) return this.currentUrl;
+    try {
+      const res = await this.sendCommand('Runtime.evaluate', {
+        expression: 'window.top === window.self ? location.href : ""',
+        returnByValue: true
+      });
+      const href = String(res?.result?.value || '');
+      if (isValidGeminiAppUrl(href)) {
+        this.currentUrl = href;
+      }
+    } catch {}
+    return this.currentUrl;
   }
 
   public async fetchUsageQuota(): Promise<UsageQuotaInfo | null> {
@@ -187,11 +333,7 @@ export class GeminiCdpBridge {
     let previousHref = '';
 
     try {
-      const locRes = await this.sendCommand('Runtime.evaluate', {
-        expression: 'location.href',
-        returnByValue: true
-      });
-      previousHref = String(locRes?.result?.value || '');
+      previousHref = await this.syncUrl();
 
       await this.sendCommand('Runtime.evaluate', {
         expression: `
@@ -231,7 +373,7 @@ export class GeminiCdpBridge {
     } finally {
       if (this.isConnected) {
         try {
-          if (previousHref && previousHref.includes('gemini.google.com') && !previousHref.endsWith('/usage')) {
+          if (isValidGeminiAppUrl(previousHref) && !previousHref.endsWith('/usage')) {
             const targetPath = new URL(previousHref).pathname + new URL(previousHref).search;
             await this.sendCommand('Runtime.evaluate', {
               expression: `
@@ -249,7 +391,7 @@ export class GeminiCdpBridge {
               returnByValue: true
             });
           }
-        } catch { }
+        } catch {}
       }
       this.suppressAutoInject = false;
     }

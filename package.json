@@ -19,6 +19,21 @@
   ],
   "main": "./out/extension.js",
   "contributes": {
+    "configuration": {
+      "title": "Gemini Web Bridge",
+      "properties": {
+        "geminiBridge.autoReattachOnStartup": {
+          "type": "boolean",
+          "default": true,
+          "description": "On VS Code startup or reload, close restored Gemini browser tabs and reopen connected sessions with their saved conversation hashes."
+        },
+        "geminiBridge.stateFilePath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a JSON temp file for storing open Gemini chat hashes and editor columns across reloads. Leave empty to use the system temp directory."
+        }
+      }
+    },
     "commands": [
       {
         "command": "geminiBridge.openAndAttach",
