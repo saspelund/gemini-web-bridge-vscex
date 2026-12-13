@@ -25,6 +25,8 @@ export class GeminiCdpBridge {
   private pending = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
   private onEvent: BridgeEventHandler;
   private onDisconnect: () => void;
+  private suppressAutoInject = false;
+  private usageCheckInFlight: Promise<UsageQuotaInfo | null> | null = null;
 
   constructor(onEvent: BridgeEventHandler, onDisconnect: () => void) {
     this.onEvent = onEvent;
@@ -72,6 +74,7 @@ export class GeminiCdpBridge {
           console.error('Failed to parse bridge payload', e);
         }
       } else if (
+        !this.suppressAutoInject &&
         msg.sessionId === this.pageSessionId &&
         (msg.method === 'Page.frameNavigated' || msg.method === 'Page.loadEventFired')
       ) {
@@ -103,6 +106,11 @@ export class GeminiCdpBridge {
     this.cdpSession = null;
     this.tab = null;
     this.pageSessionId = null;
+    this.suppressAutoInject = false;
+    this.usageCheckInFlight = null;
+    for (const { reject } of this.pending.values()) {
+      reject(new Error('CDP session closed'));
+    }
     this.pending.clear();
   }
 
@@ -157,6 +165,7 @@ export class GeminiCdpBridge {
   }
 
   public async injectScript(): Promise<void> {
+    if (!this.isConnected) return;
     await this.sendCommand('Runtime.evaluate', {
       expression: INJECTED_CLIENT_SCRIPT,
       userGesture: true
@@ -164,99 +173,51 @@ export class GeminiCdpBridge {
   }
 
   public async fetchUsageQuota(): Promise<UsageQuotaInfo | null> {
-    if (!this.cdpSession) return null;
+    if (!this.isConnected) return null;
+    if (this.usageCheckInFlight) return this.usageCheckInFlight;
 
-    let tempTab: any = null;
-    let tempCdp: any = null;
+    this.usageCheckInFlight = this.runBackgroundUsageCheck().finally(() => {
+      this.usageCheckInFlight = null;
+    });
+    return this.usageCheckInFlight;
+  }
+
+  private async runBackgroundUsageCheck(): Promise<UsageQuotaInfo | null> {
+    this.suppressAutoInject = true;
+    let previousHref = '';
+
     try {
-      const win = vscode.window as any;
-      tempTab = await win.openBrowserTab('https://gemini.google.com', {
-        viewColumn: vscode.ViewColumn.Beside,
-        preserveFocus: true
+      const locRes = await this.sendCommand('Runtime.evaluate', {
+        expression: 'location.href',
+        returnByValue: true
       });
-      tempCdp = await tempTab.startCDPSession();
+      previousHref = String(locRes?.result?.value || '');
 
-      let nextTempId = 1;
-      const tempPending = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void }>();
-      tempCdp.onDidReceiveMessage((raw: any) => {
-        const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
-        if (msg.id && tempPending.has(msg.id)) {
-          const { resolve, reject } = tempPending.get(msg.id)!;
-          tempPending.delete(msg.id);
-          if (msg.error) reject(new Error(msg.error.message));
-          else resolve(msg.result);
-        }
+      await this.sendCommand('Runtime.evaluate', {
+        expression: `
+          (() => {
+            window.__geminiBridgeSuppressDecorate = true;
+            const link = document.querySelector('a[href*="/usage"]');
+            if (link) {
+              link.click();
+            } else {
+              history.pushState({}, '', '/usage');
+              window.dispatchEvent(new PopStateEvent('popstate'));
+            }
+          })();
+        `,
+        userGesture: true
       });
 
-      const sendTemp = (method: string, params: Record<string, any> = {}, sid?: string) =>
-        new Promise<any>((resolve, reject) => {
-          const id = nextTempId++;
-          tempPending.set(id, { resolve, reject });
-          const pkt: any = { id, method, params };
-          if (sid) pkt.sessionId = sid;
-          tempCdp.sendMessage(pkt);
-        });
-
-      const { targetInfos } = await sendTemp('Target.getTargets');
-      const usageTarget =
-        targetInfos.find((t: any) => t.type === 'page' && t.url?.includes('gemini.google.com')) ||
-        targetInfos.find((t: any) => t.type === 'page');
-
-      if (!usageTarget) return null;
-
-      const { sessionId } = await sendTemp('Target.attachToTarget', {
-        targetId: usageTarget.targetId,
-        flatten: true
-      });
-      await sendTemp('Runtime.enable', {}, sessionId);
-
-      // 1. Wait until we are actually on https://gemini.google.com and the UI has booted
-      for (let i = 0; i < 16; i++) {
-        await new Promise((r) => setTimeout(r, 350));
-        const readyRes = await sendTemp(
-          'Runtime.evaluate',
-          {
-            expression: `Boolean(
-              location.hostname === 'gemini.google.com' &&
-              location.pathname.startsWith('/app') &&
-              document.querySelector('rich-textarea, nav, [role="main"]')
-            )`,
-            returnByValue: true
-          },
-          sessionId
-        );
-        if (readyRes?.result?.value) break;
-      }
-
-      // 2. Navigate to /usage via SPA router (or click Usage link if present)
-      await sendTemp(
-        'Runtime.evaluate',
-        {
-          expression: `
-            (() => {
-              const link = document.querySelector('a[href*="/usage"]');
-              if (link) {
-                link.click();
-              } else {
-                window.history.pushState({}, '', '/usage');
-                window.dispatchEvent(new PopStateEvent('popstate'));
-              }
-            })();
-          `,
-          userGesture: true
-        },
-        sessionId
-      );
-
-      // 3. Poll until the usage percentages render
       let bodyText = '';
       for (let i = 0; i < 16; i++) {
-        await new Promise((r) => setTimeout(r, 400));
-        const evalRes = await sendTemp(
-          'Runtime.evaluate',
-          { expression: 'document.body ? document.body.innerText : ""', returnByValue: true },
-          sessionId
-        );
+        await new Promise((r) => setTimeout(r, 350));
+        if (!this.isConnected) return null;
+
+        const evalRes = await this.sendCommand('Runtime.evaluate', {
+          expression: 'document.body ? document.body.innerText : ""',
+          returnByValue: true
+        });
         bodyText = String(evalRes?.result?.value || '');
         if (/Current usage/i.test(bodyText) && /\d+\s*%\s*used/i.test(bodyText)) {
           break;
@@ -265,11 +226,32 @@ export class GeminiCdpBridge {
 
       return parseUsageText(bodyText);
     } catch (err) {
-      console.error('[GeminiBridge] Usage scrape failed:', err);
+      console.error('[GeminiBridge] Background usage check failed:', err);
       return null;
     } finally {
-      try { tempCdp?.close?.(); } catch { }
-      try { tempTab?.close?.(); } catch { }
+      if (this.isConnected) {
+        try {
+          if (previousHref && previousHref.includes('gemini.google.com') && !previousHref.endsWith('/usage')) {
+            const targetPath = new URL(previousHref).pathname + new URL(previousHref).search;
+            await this.sendCommand('Runtime.evaluate', {
+              expression: `
+                (() => {
+                  history.pushState({}, '', ${JSON.stringify(targetPath)});
+                  window.dispatchEvent(new PopStateEvent('popstate'));
+                  window.__geminiBridgeSuppressDecorate = false;
+                })();
+              `,
+              userGesture: true
+            });
+          } else {
+            await this.sendCommand('Runtime.evaluate', {
+              expression: 'window.__geminiBridgeSuppressDecorate = false;',
+              returnByValue: true
+            });
+          }
+        } catch { }
+      }
+      this.suppressAutoInject = false;
     }
   }
 
@@ -330,7 +312,6 @@ export class GeminiCdpBridge {
 
 function to24HourTime(rawReset: string | undefined): string | null {
   if (!rawReset) return null;
-  // Extract time like "4:15 PM", "11:05 am", or "16:15" (ignoring any date prefix)
   const match = rawReset.match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(AM|PM)?/i);
   if (!match) return null;
 
@@ -347,7 +328,6 @@ function to24HourTime(rawReset: string | undefined): string | null {
 function parseUsageText(rawBody: string): UsageQuotaInfo {
   const clean = rawBody.replace(/\s+/g, ' ').trim();
 
-  // Isolate the "Current usage" section before "Weekly limit"
   const currentSection = clean.match(/Current usage(.*?)(?=Weekly limit|$)/i)?.[1] || clean;
   const currentPctMatch = currentSection.match(/(\d+)\s*%\s*used/i);
   const currentResetMatch = currentSection.match(/Resets?\s+(?:at\s+)?(\d{1,2}:\d{2}\s*(?:AM|PM)?)/i);
@@ -357,7 +337,6 @@ function parseUsageText(rawBody: string): UsageQuotaInfo {
     : null;
   const fiveHourReset24 = currentResetMatch ? to24HourTime(currentResetMatch[1]) : null;
 
-  // Isolate the "Weekly limit" section (where "Resets Dec 19 at 2:29 PM" precedes "0% used")
   const weeklySection = clean.match(/Weekly limit(.*)$/i)?.[1] || '';
   const weeklyPctMatch = weeklySection.match(/(\d+)\s*%\s*used/i);
   const weeklyResetMatch = weeklySection.match(

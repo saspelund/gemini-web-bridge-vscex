@@ -11,14 +11,22 @@
   "enabledApiProposals": [
     "browser"
   ],
-  "categories": ["Other"],
-  "activationEvents": ["onStartupFinished"],
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
   "main": "./out/extension.js",
   "contributes": {
     "commands": [
       {
         "command": "geminiBridge.openAndAttach",
         "title": "Gemini Bridge: Open & Attach Gemini Web Chat"
+      },
+      {
+        "command": "geminiBridge.refreshUsage",
+        "title": "Gemini Bridge: Refresh Usage Quota"
       },
       {
         "command": "geminiBridge.sendFileToChat",
@@ -34,7 +42,7 @@
       },
       {
         "command": "geminiBridge.openUsageInVSCode",
-        "title": "Gemini Bridge: Open Usage Page in VS Code"
+        "title": "Gemini Bridge: Check Usage in Background"
       }
     ],
     "keybindings": [
@@ -87,10 +95,6 @@
   "devDependencies": {
     "@types/node": "^20.0.0",
     "@types/vscode": "^1.100.0",
-    "@types/ws": "^8.5.10",
     "typescript": "^5.4.0"
-  },
-  "dependencies": {
-    "ws": "^8.16.0"
   }
 }

@@ -2,6 +2,7 @@ export const INJECTED_CLIENT_SCRIPT = `
 (() => {
   if (window.__geminiBridgeInstalled) return;
   window.__geminiBridgeInstalled = true;
+  window.__geminiBridgeSuppressDecorate = false;
 
   function emitToVSCode(action, payload) {
     if (typeof window.__geminiBridgeSend === 'function') {
@@ -55,9 +56,8 @@ export const INJECTED_CLIENT_SCRIPT = `
     return 'txt';
   }
 
-    function extractFilenameCandidate(text) {
+  function extractFilenameCandidate(text) {
     if (!text) return null;
-    // Matches filenames even when followed by punctuation like "hello.py:" or "(src/app.ts)"
     const fileMatch = text.match(/(?:^|[\\s\\\`"'(>\\[*])((?:[\\w.-]+\\/)*[\\w.-]+\\.(?:ts|tsx|js|jsx|py|json|html|css|scss|sh|bash|ps1|rs|go|cpp|c|h|hpp|java|sql|yaml|yml|toml|md|txt|xml|env|cfg|ini|onnx))(?=[\\s\\\`"'<)\\]*:.,;!?]|$)/i);
     if (fileMatch) return fileMatch[1];
     const specialMatch = text.match(/\\b(Dockerfile|Makefile|CMakeLists\\.txt|\\.gitignore|\\.vscodeignore)\\b/);
@@ -66,18 +66,15 @@ export const INJECTED_CLIENT_SCRIPT = `
   }
 
   function detectSuggestedFilename(preEl, codeText) {
-    // 1. Check code block header container above <pre>
-    const wrapper = preEl.closest('code-block, .code-block');
+    const wrapper = preEl.closest ? preEl.closest('code-block, .code-block') : null;
     if (wrapper) {
       const header = wrapper.querySelector('[class*="header"], [class*="title"], span');
       const fromHeader = extractFilenameCandidate(header?.textContent || '');
       if (fromHeader) return fromHeader;
     }
 
-    // 2. Walk up through Gemini's nested custom elements (up to 12 levels) and check preceding siblings
     let cur = preEl;
     for (let depth = 0; depth < 12 && cur; depth++) {
-      // Stop if we reach the outer message container
       if (cur.tagName && (cur.tagName.includes('MESSAGE') || cur.classList?.contains('model-response-text'))) {
         break;
       }
@@ -93,7 +90,6 @@ export const INJECTED_CLIENT_SCRIPT = `
       cur = cur.parentElement;
     }
 
-    // 3. Check top 3 lines of the code snippet itself (e.g., // src/app.ts or # script.py)
     const topLines = (codeText || '').split('\\n').slice(0, 3).join('\\n');
     const fromComment = extractFilenameCandidate(topLines);
     if (fromComment) return fromComment;
@@ -102,6 +98,7 @@ export const INJECTED_CLIENT_SCRIPT = `
   }
 
   function decorateCodeBlocks() {
+    if (window.__geminiBridgeSuppressDecorate) return;
     const preBlocks = document.querySelectorAll('pre');
     preBlocks.forEach((pre) => {
       if (pre.dataset.geminiBridgeBound === '1') return;
@@ -144,7 +141,15 @@ export const INJECTED_CLIENT_SCRIPT = `
     });
   }
 
-  // Dark-themed floating selection pill
+  let decorateTimer = null;
+  function scheduleDecorate() {
+    if (decorateTimer !== null) return;
+    decorateTimer = window.setTimeout(() => {
+      decorateTimer = null;
+      decorateCodeBlocks();
+    }, 120);
+  }
+
   const floatMenu = document.createElement('div');
   Object.assign(floatMenu.style, {
     position: 'fixed',
@@ -195,8 +200,9 @@ export const INJECTED_CLIENT_SCRIPT = `
     }, 10);
   });
 
-  const observer = new MutationObserver(() => decorateCodeBlocks());
-  observer.observe(document.body, { childList: true, subtree: true });
+  const observeTarget = document.querySelector('main, [role="main"]') || document.body;
+  const observer = new MutationObserver(() => scheduleDecorate());
+  observer.observe(observeTarget, { childList: true, subtree: true });
   decorateCodeBlocks();
 })();
 `;

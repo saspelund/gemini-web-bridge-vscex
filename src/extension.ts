@@ -18,12 +18,19 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(statusBar);
 
   let refreshTimer: NodeJS.Timeout | undefined;
+  let isCheckingUsage = false;
 
   const updateUsageStatus = async () => {
-    if (!bridge.isConnected) return;
-    const quota = await bridge.fetchUsageQuota();
-    if (!bridge.isConnected) return;
-    applyConnectedQuotaStatus(statusBar, quota);
+    if (!bridge.isConnected || isCheckingUsage) return;
+    isCheckingUsage = true;
+    statusBar.text = '$(sync~spin) Gemini Bridge: Checking quota...';
+    try {
+      const quota = await bridge.fetchUsageQuota();
+      if (!bridge.isConnected) return;
+      applyConnectedQuotaStatus(statusBar, quota);
+    } finally {
+      isCheckingUsage = false;
+    }
   };
 
   const bridge = new GeminiCdpBridge(
@@ -43,6 +50,7 @@ export function activate(context: vscode.ExtensionContext) {
         clearInterval(refreshTimer);
         refreshTimer = undefined;
       }
+      isCheckingUsage = false;
       setDisconnectedStatus(statusBar);
     }
   );
@@ -53,49 +61,11 @@ export function activate(context: vscode.ExtensionContext) {
     }
   });
 
+  // Background usage check command (never opens a new browser tab)
   context.subscriptions.push(
     vscode.commands.registerCommand('geminiBridge.openUsageInVSCode', async () => {
-      const win = vscode.window as any;
-      if (typeof win.openBrowserTab === 'function') {
-        const usageTab = await win.openBrowserTab('https://gemini.google.com', {
-          viewColumn: vscode.ViewColumn.Beside
-        });
-        const cdp = await usageTab.startCDPSession();
-        let id = 1;
-        cdp.onDidReceiveMessage((raw: any) => {
-          const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
-          if (msg.id === 1 && msg.result?.targetInfos) {
-            const target = msg.result.targetInfos.find((t: any) => t.type === 'page');
-            if (target) {
-              cdp.sendMessage({
-                id: 2,
-                method: 'Target.attachToTarget',
-                params: { targetId: target.targetId, flatten: true }
-              });
-            }
-          } else if (msg.id === 2 && msg.result?.sessionId) {
-            setTimeout(() => {
-              cdp.sendMessage({
-                id: 3,
-                sessionId: msg.result.sessionId,
-                method: 'Runtime.evaluate',
-                params: {
-                  expression: `
-                    const link = document.querySelector('a[href*="/usage"]');
-                    if (link) { link.click(); }
-                    else {
-                      window.history.pushState({}, '', '/usage');
-                      window.dispatchEvent(new PopStateEvent('popstate'));
-                    }
-                  `,
-                  userGesture: true
-                }
-              });
-            }, 2000);
-          }
-        });
-        cdp.sendMessage({ id: id++, method: 'Target.getTargets', params: {} });
-      }
+      if (!(await ensureConnected(bridge))) return;
+      await updateUsageStatus();
     })
   );
 
@@ -104,14 +74,12 @@ export function activate(context: vscode.ExtensionContext) {
     vscode.commands.registerCommand('geminiBridge.openAndAttach', async () => {
       if (bridge.isConnected) {
         await bridge.injectScript();
-        statusBar.text = '$(sync~spin) Gemini Bridge: Checking quota...';
         await updateUsageStatus();
         return;
       }
 
       try {
         await bridge.openAndConnect('https://gemini.google.com/app');
-        statusBar.text = '$(sync~spin) Gemini Bridge: Checking quota...';
         await updateUsageStatus();
 
         if (refreshTimer) clearInterval(refreshTimer);
@@ -129,7 +97,6 @@ export function activate(context: vscode.ExtensionContext) {
   context.subscriptions.push(
     vscode.commands.registerCommand('geminiBridge.refreshUsage', async () => {
       if (!(await ensureConnected(bridge))) return;
-      statusBar.text = '$(sync~spin) Gemini Bridge: Refreshing...';
       await updateUsageStatus();
     })
   );
@@ -248,7 +215,7 @@ function applyConnectedQuotaStatus(
   }
 
   md.appendMarkdown(
-    '\n[$(refresh) Refresh Quota](command:geminiBridge.refreshUsage)  |  [Open Usage Page](command:geminiBridge.openUsageInVSCode)'
+    '\n[$(refresh) Refresh Quota](command:geminiBridge.refreshUsage)  |  [Check Usage in Background](command:geminiBridge.openUsageInVSCode)'
   );
   statusBar.tooltip = md;
 }
@@ -265,6 +232,15 @@ async function ensureConnected(bridge: GeminiCdpBridge): Promise<boolean> {
   return false;
 }
 
+function sanitizeRelativeFilename(rawName: string, fallbackExt: string): string {
+  const normalized = rawName.replace(/\\/g, '/').replace(/^\/+/, '');
+  const safeParts = normalized
+    .split('/')
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .map((seg) => seg.replace(/[<>:"|?*]/g, '_'));
+  return safeParts.length > 0 ? safeParts.join('/') : `gemini-snippet.${fallbackExt}`;
+}
+
 async function handleSaveCodeToWorkspace(
   code: string,
   language: string,
@@ -272,7 +248,9 @@ async function handleSaveCodeToWorkspace(
 ) {
   const folder = vscode.workspace.workspaceFolders?.[0];
   const ext = EXT_MAP[language] || 'txt';
-  const targetName = suggestedFilename || `gemini-snippet.${ext}`;
+  const targetName = suggestedFilename
+    ? sanitizeRelativeFilename(suggestedFilename, ext)
+    : `gemini-snippet.${ext}`;
 
   const defaultUri = folder
     ? vscode.Uri.joinPath(folder.uri, ...targetName.split('/'))
