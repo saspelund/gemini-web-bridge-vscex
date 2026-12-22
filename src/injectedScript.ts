@@ -7,8 +7,9 @@ export const INJECTED_CLIENT_SCRIPT = `
   }
 
   function emitToVSCode(action, payload) {
+    const safePayload = payload && typeof payload === 'object' ? payload : {};
     if (typeof window.__geminiBridgeSend === 'function') {
-      window.__geminiBridgeSend(JSON.stringify({ action, ...payload }));
+      window.__geminiBridgeSend(JSON.stringify({ action, ...safePayload }));
     } else {
       console.warn('[GeminiBridge] Bridge binding not ready');
     }
@@ -62,7 +63,7 @@ export const INJECTED_CLIENT_SCRIPT = `
 
   function extractFilenameCandidate(text) {
     if (!text) return null;
-    const fileMatch = text.match(/(?:^|[\s\`"'(>\[\*])((?:[\w.-]+\/)*[\w.-]+\.(?:ahk|ts|tsx|js|jsx|py|json|html|css|scss|sh|bash|ps1|rs|go|cpp|c|h|hpp|java|sql|yaml|yml|toml|md|txt|xml|env|cfg|ini|onnx))(?=[\s\`"'<)\]*:.,;!?]|$)/i);
+    const fileMatch = text.match(/(?:^|[\\s\`"'(>[\\*])((?:[\\w.-]+\\/)*[\\w.-]+\\.(?:ahk|ts|tsx|js|jsx|py|json|html|css|scss|sh|bash|ps1|rs|go|cpp|c|h|hpp|java|sql|yaml|yml|toml|md|txt|xml|env|cfg|ini|onnx))(?=[\\s\`"'<)\\]*:.,;!?]|$)/i);
     if (fileMatch) return fileMatch[1];
     const specialMatch = text.match(/\\b(Dockerfile|Makefile|CMakeLists\\.txt|\\.gitignore|\\.vscodeignore)\\b/);
     if (specialMatch) return specialMatch[1];
@@ -210,12 +211,15 @@ export const INJECTED_CLIENT_SCRIPT = `
 
   document.addEventListener('mouseup', (e) => {
     const menu = ensureFloatMenu();
-    if (menu.contains(e.target)) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (target && menu.contains(target)) return;
     setTimeout(() => {
       const text = window.getSelection()?.toString().trim();
       if (text && text.length > 0) {
-        menu.style.left = Math.min(e.clientX, window.innerWidth - 230) + 'px';
-        menu.style.top = Math.max(10, e.clientY - 40) + 'px';
+        const clampedLeft = Math.max(8, Math.min(e.clientX, window.innerWidth - 230));
+        const clampedTop = Math.max(10, Math.min(e.clientY - 40, window.innerHeight - 48));
+        menu.style.left = clampedLeft + 'px';
+        menu.style.top = clampedTop + 'px';
         menu.style.display = 'flex';
       } else {
         menu.style.display = 'none';

@@ -12,12 +12,15 @@ export class GeminiCdpBridge {
   private pageSessionId: string | null = null;
   private nextId = 1;
   private pending = new Map<number, { resolve: (val: any) => void; reject: (err: any) => void }>();
+  private listeners: Array<{ dispose?: () => void }> = [];
   private onEvent: BridgeEventHandler;
   private onDisconnect: (bridge: GeminiCdpBridge) => void;
   private onUrlChange?: (bridge: GeminiCdpBridge, url: string) => void;
   private suppressAutoInject = false;
+  private suppressUrlNotify = false;
   private usageCheckInFlight: Promise<UsageQuotaInfo | null> | null = null;
   private disconnectedNotified = false;
+  private generation = 0;
 
   constructor(
     id: string,
@@ -43,7 +46,7 @@ export class GeminiCdpBridge {
   }
 
   public async openAndConnect(url = 'https://gemini.google.com/app'): Promise<void> {
-    this.teardownInternal();
+    await this.teardownInternal('Reconnecting browser tab');
     this.disconnectedNotified = false;
     this.currentUrl = isValidGeminiAppUrl(url) ? url : 'https://gemini.google.com/app';
 
@@ -62,10 +65,11 @@ export class GeminiCdpBridge {
   }
 
   public async attachToTab(tab: any, fallbackUrl = 'https://gemini.google.com/app'): Promise<void> {
-    this.teardownInternal();
+    await this.teardownInternal('Attaching to new browser tab');
     this.disconnectedNotified = false;
     this.currentUrl = isValidGeminiAppUrl(fallbackUrl) ? fallbackUrl : 'https://gemini.google.com/app';
     this.tab = tab;
+    const attachGen = this.generation;
 
     if (!tab || typeof tab.startCDPSession !== 'function') {
       throw new Error('Target tab does not support CDP sessions.');
@@ -74,8 +78,16 @@ export class GeminiCdpBridge {
     const cdp = await tab.startCDPSession();
     this.cdpSession = cdp;
 
-    cdp.onDidReceiveMessage((raw: any) => {
-      const msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+    const msgSub = cdp.onDidReceiveMessage((raw: any) => {
+      let msg: any;
+      try {
+        msg = typeof raw === 'string' ? JSON.parse(raw) : raw;
+      } catch (e) {
+        console.error('Failed to parse CDP message', e);
+        return;
+      }
+      if (!msg || typeof msg !== 'object') return;
+
       if (msg.id && this.pending.has(msg.id)) {
         const { resolve, reject } = this.pending.get(msg.id)!;
         this.pending.delete(msg.id);
@@ -91,7 +103,9 @@ export class GeminiCdpBridge {
           if (payload.action === 'urlChanged' && typeof payload.url === 'string') {
             if (isValidGeminiAppUrl(payload.url) && payload.url !== this.currentUrl) {
               this.currentUrl = payload.url;
-              this.onUrlChange?.(this, payload.url);
+              if (!this.suppressUrlNotify) {
+                this.onUrlChange?.(this, payload.url);
+              }
             }
             return;
           }
@@ -100,7 +114,6 @@ export class GeminiCdpBridge {
           console.error('Failed to parse bridge payload', e);
         }
       } else if (
-        !this.suppressAutoInject &&
         msg.sessionId === this.pageSessionId &&
         (msg.method === 'Page.frameNavigated' ||
           msg.method === 'Page.navigatedWithinDocument' ||
@@ -110,21 +123,30 @@ export class GeminiCdpBridge {
         const navUrl = msg.params?.frame?.url || msg.params?.url;
         if (isMainFrame && isValidGeminiAppUrl(navUrl) && navUrl !== this.currentUrl) {
           this.currentUrl = navUrl;
-          this.onUrlChange?.(this, navUrl);
+          if (!this.suppressUrlNotify) {
+            this.onUrlChange?.(this, navUrl);
+          }
         }
-        this.injectScript().catch(() => { });
+        if (!this.suppressAutoInject) {
+          this.injectScript(attachGen).catch(() => {});
+        }
       }
     });
+    this.listeners.push(msgSub);
 
     if (typeof cdp.onDidClose === 'function') {
-      cdp.onDidClose(() => {
-        this.handleSessionClosed();
-      });
+      this.listeners.push(
+        cdp.onDidClose(() => {
+          this.handleSessionClosed();
+        })
+      );
     }
     if (typeof tab.onDidClose === 'function') {
-      tab.onDidClose(() => {
-        this.handleSessionClosed();
-      });
+      this.listeners.push(
+        tab.onDidClose(() => {
+          this.handleSessionClosed();
+        })
+      );
     }
 
     try {
@@ -132,28 +154,39 @@ export class GeminiCdpBridge {
       await this.setupPageSession();
       await this.syncUrl();
     } catch (err) {
-      this.teardownInternal();
+      await this.teardownInternal('Attach failed');
       throw err;
     }
   }
 
-  private teardownInternal(): void {
-    try {
-      this.cdpSession?.close?.();
-    } catch { }
+  private async teardownInternal(reason: string): Promise<void> {
+    this.generation++;
+    for (const sub of this.listeners.splice(0)) {
+      try {
+        sub?.dispose?.();
+      } catch {}
+    }
+    const cdp = this.cdpSession;
     this.cdpSession = null;
     this.tab = null;
     this.pageSessionId = null;
     this.suppressAutoInject = false;
+    this.suppressUrlNotify = false;
     this.usageCheckInFlight = null;
+
+    if (cdp && typeof cdp.close === 'function') {
+      try {
+        await cdp.close();
+      } catch {}
+    }
     for (const { reject } of this.pending.values()) {
-      reject(new Error('CDP session closed'));
+      reject(new Error(`CDP session closed: ${reason}`));
     }
     this.pending.clear();
   }
 
   private handleSessionClosed(): void {
-    this.teardownInternal();
+    void this.teardownInternal('Remote session closed');
     if (!this.disconnectedNotified) {
       this.disconnectedNotified = true;
       this.onDisconnect(this);
@@ -162,7 +195,7 @@ export class GeminiCdpBridge {
 
   public disconnect(): void {
     this.disconnectedNotified = true;
-    this.teardownInternal();
+    void this.teardownInternal('Disconnected by caller');
   }
 
   public async sendCommand(
@@ -196,7 +229,12 @@ export class GeminiCdpBridge {
 
   private async attachToPageTarget(): Promise<void> {
     const { targetInfos } = await this.sendCommand('Target.getTargets', {}, '');
+    const expectedHash = this.chatHash;
     const pageTarget =
+      (expectedHash &&
+        targetInfos.find(
+          (t: any) => t.type === 'page' && isValidGeminiAppUrl(t.url) && extractChatHash(t.url) === expectedHash
+        )) ||
       targetInfos.find((t: any) => t.type === 'page' && isValidGeminiAppUrl(t.url)) ||
       targetInfos.find((t: any) => t.type === 'page' && !t.url?.includes('ogs.google.com'));
 
@@ -263,11 +301,11 @@ export class GeminiCdpBridge {
       expression: urlWatcherScript,
       userGesture: true
     });
-    await this.injectScript();
+    await this.injectScript(this.generation);
   }
 
-  public async injectScript(): Promise<void> {
-    if (!this.isConnected) return;
+  public async injectScript(expectedGen = this.generation): Promise<void> {
+    if (!this.isConnected || this.suppressAutoInject || expectedGen !== this.generation) return;
     try {
       const res = await this.sendCommand('Runtime.evaluate', {
         expression: INJECTED_CLIENT_SCRIPT,
@@ -292,7 +330,7 @@ export class GeminiCdpBridge {
       if (isValidGeminiAppUrl(href)) {
         this.currentUrl = href;
       }
-    } catch { }
+    } catch {}
     return this.currentUrl;
   }
 
@@ -308,6 +346,7 @@ export class GeminiCdpBridge {
 
   private async runBackgroundUsageCheck(): Promise<UsageQuotaInfo | null> {
     this.suppressAutoInject = true;
+    this.suppressUrlNotify = true;
     let previousHref = '';
 
     try {
@@ -353,6 +392,7 @@ export class GeminiCdpBridge {
         try {
           if (isValidGeminiAppUrl(previousHref) && !previousHref.endsWith('/usage')) {
             const targetPath = new URL(previousHref).pathname + new URL(previousHref).search;
+            this.currentUrl = previousHref;
             await this.sendCommand('Runtime.evaluate', {
               expression: `
                 (() => {
@@ -369,9 +409,10 @@ export class GeminiCdpBridge {
               returnByValue: true
             });
           }
-        } catch { }
+        } catch {}
       }
       this.suppressAutoInject = false;
+      this.suppressUrlNotify = false;
     }
   }
 
@@ -417,7 +458,13 @@ export class GeminiCdpBridge {
           if (box.tagName === 'TEXTAREA') {
             box.value += (box.value ? '\\n\\n' : '') + formatted;
           } else {
-            document.execCommand('insertText', false, (box.innerText.trim() ? '\\n\\n' : '') + formatted);
+            const existing = typeof box.innerText === 'string' ? box.innerText : (box.textContent || '');
+            const prefix = existing.trim() ? '\\n\\n' : '';
+            if (typeof document.execCommand === 'function') {
+              document.execCommand('insertText', false, prefix + formatted);
+            } else {
+              box.textContent = existing + prefix + formatted;
+            }
           }
           box.dispatchEvent(new Event('input', { bubbles: true }));
           return true;
