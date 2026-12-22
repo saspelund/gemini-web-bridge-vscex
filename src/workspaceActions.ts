@@ -5,7 +5,8 @@ const EXT_MAP: Record<string, string> = {
   python: 'py', py: 'py', bash: 'sh', sh: 'sh', shell: 'sh',
   powershell: 'ps1', json: 'json', html: 'html', css: 'css',
   rust: 'rs', go: 'go', cpp: 'cpp', c: 'c', java: 'java',
-  sql: 'sql', yaml: 'yaml', markdown: 'md'
+  sql: 'sql', yaml: 'yaml', markdown: 'md', ahk: 'ahk',
+  autohotkey: 'ahk'
 };
 
 export function sanitizeRelativeFilename(rawName: string, fallbackExt: string): string {

@@ -268,10 +268,17 @@ export class GeminiCdpBridge {
 
   public async injectScript(): Promise<void> {
     if (!this.isConnected) return;
-    await this.sendCommand('Runtime.evaluate', {
-      expression: INJECTED_CLIENT_SCRIPT,
-      userGesture: true
-    });
+    try {
+      const res = await this.sendCommand('Runtime.evaluate', {
+        expression: INJECTED_CLIENT_SCRIPT,
+        userGesture: true
+      });
+      if (res?.exceptionDetails) {
+        console.error('[GeminiBridge] injectScript exception:', res.exceptionDetails.text || res.exceptionDetails);
+      }
+    } catch (err) {
+      console.error('[GeminiBridge] injectScript failed:', err);
+    }
   }
 
   public async syncUrl(): Promise<string> {
